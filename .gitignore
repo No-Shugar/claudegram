@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+node_modules/
+dist/
+data/
+logs/
+voice/.venv/
+spikes/tmp*
+spikes/hookproj/hook.*
+.superpowers/

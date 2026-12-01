@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://telegram.org; style-src 'self'; connect-src 'none'; img-src 'none'; base-uri 'none'; form-action 'none'">
+<script src="https://telegram.org/js/telegram-web-app.js?65"></script>
+<link rel="stylesheet" href="panel.css">
+<script type="module" src="panel.js"></script>
+<title>Claude — панель</title>
+</head>
+<body>
+<main>
+  <section id="limit" class="card">
+    <h2>Лимит</h2>
+    <div id="limit-rows"></div>
+  </section>
+  <p id="age" class="muted"></p>
+  <p id="stale" class="warn" hidden>Данные устарели — закрой панель и нажми /panel в чате.</p>
+  <h2>Сессии</h2>
+  <div id="sessions"></div>
+  <section id="compose" class="card" hidden>
+    <p id="chosen"></p>
+    <textarea id="task" rows="4" maxlength="3000" placeholder="Задача для сессии (можно пусто — тогда просто войти)"></textarea>
+    <p id="error" class="warn" hidden></p>
+    <div class="actions">
+      <button id="send" class="primary">Отправить</button>
+      <button id="later">После сброса лимита</button>
+      <button id="use">Просто войти</button>
+    </div>
+  </section>
+  <p id="empty" class="muted" hidden>Нет данных. Закрой панель и нажми /panel в чате.</p>
+</main>
+</body>
+</html>
