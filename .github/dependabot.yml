@@ -8,6 +8,10 @@ updates:
     directory: /voice
     schedule:
       interval: weekly
+    ignore:
+      # faster-whisper calls av.open(..., metadata_errors=...), removed in PyAV 16+; see voice/requirements.txt
+      - dependency-name: av
+        versions: [">=16"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
