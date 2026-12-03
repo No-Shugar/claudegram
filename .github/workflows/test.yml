@@ -12,7 +12,7 @@ jobs:
     # Windows only for now: the bot targets Windows (scheduled task, .ps1/.vbs, Windows paths in tests)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 24
