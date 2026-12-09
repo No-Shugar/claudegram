@@ -59,6 +59,33 @@ describe("telegram owner filter", () => {
     expect(apiCalls[0]).toMatchObject({ method: "sendMessage", payload: { reply_markup: { keyboard: [[{ text: "📱 Панель", web_app: { url: "https://x/p/#d=abc" } }]] } } });
   });
 
+  it("sendButtons sends one inline keyboard with each button's data", async () => {
+    const { tg, apiCalls } = make();
+    await tg.sendButtons("🗂 Последние 2:", [[{ text: "1. Атлас", data: "s:a" }], [{ text: "2. Бот 🖥", data: "s:b" }]]);
+    expect(apiCalls[0]).toMatchObject({
+      method: "sendMessage",
+      payload: { text: "🗂 Последние 2:", reply_markup: { inline_keyboard: [[{ text: "1. Атлас", callback_data: "s:a" }], [{ text: "2. Бот 🖥", callback_data: "s:b" }]] } },
+    });
+  });
+
+  it("a button tap of the owner reaches onButton and is acknowledged; a stranger's tap is dropped", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tg-"));
+    const onButton = vi.fn(async () => {});
+    const tg = createBot(cfg(dir), { onInbound: vi.fn(), onVoice: vi.fn(), onButton }, { botInfo: { id: 123456789, is_bot: true, first_name: "b", username: "b_bot" } as any });
+    const calls: string[] = [];
+    tg.bot.api.config.use(async (_p, method) => { calls.push(method); return { ok: true, result: true } as any; });
+    const tap = (fromId: number) => ({
+      update_id: uid++,
+      callback_query: { id: "q" + uid, chat_instance: "c", data: "s:abc", from: { id: fromId, is_bot: false, first_name: "x" }, message: { message_id: 5, date: 0, chat: { id: fromId, type: "private" } } },
+    });
+    await tg.bot.handleUpdate(tap(42) as any);
+    expect(onButton).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
+    await tg.bot.handleUpdate(tap(OWNER) as any);
+    expect(onButton).toHaveBeenCalledWith("s:abc");
+    expect(calls).toContain("answerCallbackQuery");
+  });
+
   it("ignores the owner in a group chat", async () => {
     const { tg, onInbound, apiCalls } = make();
     await tg.bot.handleUpdate(msg({ text: "да", chat: { id: -100, type: "group", title: "g" } }) as any);

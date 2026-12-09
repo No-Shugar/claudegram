@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { createServer, type Server } from "node:http";
+import { createServer, type Server, type ServerResponse } from "node:http";
 import { basename } from "node:path";
 import { timingSafeEqual } from "node:crypto";
 import { classifyReply, decide } from "./approval.js";
@@ -9,6 +9,7 @@ import type { LlmCall } from "./llm.js";
 import { maskSecrets } from "./mask.js";
 import type { BotState } from "./bot-state.js";
 import type { Registry } from "./registry.js";
+import type { Channels } from "./channels.js";
 
 export type BridgeDeps = {
   /** Who wrote to a session when — for the stale-terminal-window guard. */
@@ -25,6 +26,8 @@ export type BridgeDeps = {
   log?(...parts: unknown[]): void;
   /** True while the bot itself runs this session (SDK): its hooks are silent, but never adopt it then. */
   botRunning?(name: string): boolean;
+  /** Windows started with `cg` (claudegram's channel server inside): messages go straight into them. */
+  channels?: Channels;
 };
 
 /**
@@ -42,6 +45,12 @@ async function adoptTerminal(d: BridgeDeps, sid: string | undefined): Promise<vo
 
 type HookInput = {
   session_id?: string;
+  /** The window's Claude process (hooks and the channel server add it): lets the channel follow /clear, /resume. */
+  claude_pid?: number | string;
+  /** Channel requests only. */
+  text?: string;
+  wait_ms?: number;
+  started_at?: number;
   transcript_path?: string;
   cwd?: string;
   tool_name?: string;
@@ -216,10 +225,12 @@ async function tailShape(path?: string): Promise<string> {
 }
 
 /** Stop hook: hand one queued Telegram message to the terminal session so Claude continues with it. */
-async function stopHook(st: BridgeState, d: BridgeDeps, h: HookInput, res: import("node:http").ServerResponse): Promise<void> {
+async function stopHook(st: BridgeState, d: BridgeDeps, h: HookInput, res: import("node:http").ServerResponse, seen: (busy: boolean) => Promise<void> | undefined): Promise<void> {
   const rec = h.session_id ? d.reg.all().find((r) => r.origin === "terminal" && r.sessionId === h.session_id) : undefined;
   if (rec) st.resolvedAtPc(rec.name, d.broker.pendingKeys(rec.name));
   const next = rec?.queue[0];
+  // a queued Telegram message handed over starts the next turn right away
+  await seen(next !== undefined);
   if (rec && next !== undefined) {
     await d.reg.update(rec.name, (x) => ({ ...x, queue: x.queue.slice(1), status: "working" }));
     // the owner wrote this from Telegram: the turn it starts reports its result back there
@@ -237,11 +248,53 @@ async function stopHook(st: BridgeState, d: BridgeDeps, h: HookInput, res: impor
   }
 }
 
+const MAX_WAIT_MS = 30_000;
+
+/** A `cg` window asks for its messages (long poll). It is a terminal session: make sure the bot knows it as one. */
+async function channelPoll(d: BridgeDeps, h: HookInput, pid: number, res: ServerResponse): Promise<void> {
+  if (!d.channels || !h.session_id || !Number.isInteger(pid) || pid <= 0) return void res.writeHead(400).end();
+  // the server keeps the id it started with; after /clear a hook moved its window to a new session
+  const sid = d.channels.resolveSid(pid, h.session_id);
+  const wait = Math.min(Math.max(Number(h.wait_ms) || 0, 0), MAX_WAIT_MS);
+  // its window said bye: a late poll must not bring it back nor re-create its record (waits, so no tight loop)
+  if (d.channels.isGone(pid)) {
+    await d.channels.poll({ sid, pid, cwd: h.cwd ?? "" }, Math.max(wait, 1_000)); // ≥1 s even if it asked for none
+    return void (res.destroyed || res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ messages: [], session_id: sid })));
+  }
+  await adoptTerminal(d, sid);
+  const cwd = h.cwd ?? "";
+  const name = terminalName(d.reg, cwd, sid);
+  if (d.reg.get(name)) await d.reg.update(name, (x) => ({ ...x, sessionId: sid, cwd: cwd || x.cwd, origin: "terminal" }));
+  else await d.reg.upsert({ name, sessionId: sid, cwd, origin: "terminal", status: "idle", queue: [], tgMessageIds: [], updatedAt: Date.now() });
+  const startedAt = Number(h.started_at) > 0 ? Number(h.started_at) : undefined;
+  const messages = await d.channels.poll({ sid, pid, cwd, startedAt }, wait);
+  if (res.destroyed) {
+    // the window went away mid-poll: put the messages back, the next poll (or the sweep) gets them
+    for (const m of messages) d.channels.push(sid, m);
+    return;
+  }
+  if (messages.length) d.log?.("channel delivered", messages.length, "to", name); // counts only, never the text
+  res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ messages, session_id: sid }));
+}
+
+/** Claude in a `cg` window answered the owner (the channel's reply tool): send it to Telegram as the session's answer. */
+async function channelReply(st: BridgeState, d: BridgeDeps, h: HookInput, pid: number, res: ServerResponse): Promise<void> {
+  const sid = h.session_id && d.channels && Number.isInteger(pid) && pid > 0 ? d.channels.resolveSid(pid, h.session_id) : h.session_id;
+  const rec = sid ? d.reg.all().find((r) => r.sessionId === sid) : undefined;
+  if (!rec || typeof h.text !== "string" || !h.text.trim()) return void res.writeHead(rec ? 400 : 404).end();
+  // answered here: the Stop fallback must not send the same turn again
+  await st.takeTg(sid!);
+  d.channels?.heard(sid!);
+  await d.send({ kind: "done", project: rec.name, origin: "terminal", body: h.text });
+  d.log?.("channel reply", rec.name, `${h.text.length} chars`);
+  res.writeHead(200).end();
+}
+
 /** Localhost HTTP endpoint the terminal PermissionRequest hook talks to. */
 export function startBridge(port: number, secret: string, d: BridgeDeps): Promise<Server> {
   const st = new BridgeState(d);
   const srv = createServer(async (req, res) => {
-    const PATHS = ["/permission", "/stop", "/prompt-check", "/session-start"];
+    const PATHS = ["/permission", "/stop", "/prompt-check", "/session-start", "/channel/poll", "/channel/reply", "/channel/bye"];
     if (req.method !== "POST" || !PATHS.includes(req.url ?? "")) return void res.writeHead(404).end();
     if (!secretOk(req.headers["x-bridge-secret"], secret)) return void res.writeHead(403).end();
 
@@ -256,11 +309,28 @@ export function startBridge(port: number, secret: string, d: BridgeDeps): Promis
     } catch {
       return void res.writeHead(400).end();
     }
+    const pid = Number(h.claude_pid);
+    // the channel server's own requests carry the id it started with: never let them move the channel back
+    if (req.url === "/channel/poll") return void (await channelPoll(d, h, pid, res));
+    if (req.url === "/channel/reply") return void (await channelReply(st, d, h, pid, res));
+    if (req.url === "/channel/bye") {
+      const done = !!h.session_id && Number.isInteger(pid) && pid > 0 && !!d.channels?.closed(pid, h.session_id);
+      d.log?.("channel bye", h.session_id?.slice(0, 8) ?? "?", done ? "closed" : "unknown");
+      return void res.writeHead(200).end();
+    }
     await adoptTerminal(d, h.session_id);
-    if (req.url === "/stop") return void (await stopHook(st, d, h, res));
+    // a hook from a `cg` window: its Claude now reports this session (/clear, /resume) — the channel follows
+    if (d.channels && h.session_id && Number.isInteger(pid) && pid > 0 && d.channels.rebind(pid, h.session_id)) d.log?.("channel rebind", `pid ${pid}`, "→", h.session_id.slice(0, 8));
+    // any hook of a cg window (permission, end of a turn, start) = Claude is alive there
+    if (h.session_id) d.channels?.heard(h.session_id);
+    // which process holds this session's window: the owner may close it from Telegram to take the session over
+    const seen = (busy?: boolean) =>
+      h.session_id && Number.isInteger(pid) && pid > 0 ? d.state?.seeWindow(h.session_id, pid, Date.now(), busy) : undefined;
+    if (req.url === "/stop") return void (await stopHook(st, d, h, res, seen));
     const json = (o: unknown) => void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(o));
     // A terminal window (re)loaded this session — /resume, startup: from now on it shows everything.
     if (req.url === "/session-start") {
+      await seen(false);
       if (h.session_id) await d.state?.markTerminalLoaded(h.session_id);
       return json({});
     }
@@ -270,6 +340,8 @@ export function startBridge(port: number, secret: string, d: BridgeDeps): Promis
       // (drops a mark left by a Telegram turn whose Stop never came — the window was closed mid-turn)
       if (h.session_id) await st.takeTg(h.session_id);
       const at = h.session_id ? d.state?.staleFor(h.session_id) : undefined;
+      // a blocked prompt starts no turn
+      await seen(at === undefined);
       if (at === undefined) return json({ block: false });
       const when = new Date(at).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
       return json({
@@ -277,6 +349,7 @@ export function startBridge(port: number, secret: string, d: BridgeDeps): Promis
         reason: `⚠️ Эту сессию продолжали из Telegram (${when}). Окно показывает старое. Сделай /resume и выбери эту сессию — увидишь всё. Сообщение не отправлено.`,
       });
     }
+    await seen(true); // a permission request: mid-turn
     const cwd = h.cwd ?? "";
     const tool = h.tool_name ?? "?";
     const input = h.tool_input ?? {};

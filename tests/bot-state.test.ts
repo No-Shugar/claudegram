@@ -6,6 +6,39 @@ import { BotState } from "../src/bot-state.js";
 
 const file = () => join(mkdtempSync(join(tmpdir(), "bs-")), "bot-state.json");
 
+describe("BotState: plain terminal windows", () => {
+  it("survives a restart (the window stays open while the bot restarts)", async () => {
+    const f = file();
+    const a = new BotState(f);
+    await a.load();
+    await a.seeWindow("s1", 77, 1000, true);
+    const b = new BotState(f);
+    await b.load();
+    expect(b.windowsOf("s1")).toEqual([{ pid: 77, at: 1000, busy: true }]);
+  });
+
+  it("the same window on another session (/clear, /resume) drops the old one; busy is kept when not given", async () => {
+    const a = new BotState(file());
+    await a.load();
+    await a.seeWindow("s1", 77, 1000, true);
+    await a.seeWindow("s1", 77, 2000);
+    expect(a.windowsOf("s1")).toEqual([{ pid: 77, at: 2000, busy: true }]);
+    await a.seeWindow("s2", 77, 3000);
+    expect(a.windowsOf("s1")).toEqual([]);
+    expect(a.windowsOf("s2")).toEqual([{ pid: 77, at: 3000, busy: false }]);
+    await a.forgetWindows("s2");
+    expect(a.windowsOf("s2")).toEqual([]);
+  });
+
+  it("two windows on one session are both remembered (closing one would leave a second copy running)", async () => {
+    const a = new BotState(file());
+    await a.load();
+    await a.seeWindow("s1", 77, 1000);
+    await a.seeWindow("s1", 88, 2000, true);
+    expect(a.windowsOf("s1").map((w) => w.pid).sort()).toEqual([77, 88]);
+  });
+});
+
 describe("BotState", () => {
   it("remembers the current session and deferred tasks across a restart", async () => {
     const f = file();

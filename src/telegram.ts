@@ -11,7 +11,11 @@ export type BotHandlers = {
   onVoice(fileId: string, replyToMsgId?: number): Promise<void>;
   /** Data the panel page sent back (web_app_data), from the owner. */
   onPanel?(data: string): Promise<void>;
+  /** The owner tapped an inline button (its callback data). */
+  onButton?(data: string): Promise<void>;
 };
+
+export type Button = { text: string; data: string };
 
 export type TelegramIO = {
   bot: Bot;
@@ -20,6 +24,8 @@ export type TelegramIO = {
   downloadFile(fileId: string, dir: string, ext: string): Promise<string>;
   /** A message with the one keyboard button that opens the panel at `url`. */
   sendPanelButton(text: string, url: string): Promise<void>;
+  /** Plain text with inline buttons under it (rows of buttons). */
+  sendButtons(text: string, rows: Button[][]): Promise<number>;
 };
 
 export function createBot(cfg: Config, h: BotHandlers, botConfig?: BotConfig<Context>, opts: { albumWaitMs?: number } = {}): TelegramIO {
@@ -52,6 +58,12 @@ export function createBot(cfg: Config, h: BotHandlers, botConfig?: BotConfig<Con
   // The panel's choice (sendData). The owner-only middleware above already dropped anyone else's.
   bot.on("message:web_app_data", async (ctx) => {
     await h.onPanel?.(ctx.message.web_app_data.data);
+  });
+
+  // A tap on an inline button. The owner-only middleware above already dropped anyone else's.
+  bot.on("callback_query:data", async (ctx) => {
+    await ctx.answerCallbackQuery().catch(() => undefined); // stops the button's spinner
+    await h.onButton?.(ctx.callbackQuery.data);
   });
 
   bot.on("message:text", async (ctx) => {
@@ -121,5 +133,12 @@ export function createBot(cfg: Config, h: BotHandlers, botConfig?: BotConfig<Con
     });
   };
 
-  return { bot, send, edit, downloadFile, sendPanelButton };
+  const sendButtons = async (text: string, rows: Button[][]) => {
+    const m = await bot.api.sendMessage(cfg.ownerId, maskSecrets(text), {
+      reply_markup: { inline_keyboard: rows.map((r) => r.map((b) => ({ text: maskSecrets(b.text), callback_data: b.data }))) },
+    });
+    return m.message_id;
+  };
+
+  return { bot, send, edit, downloadFile, sendPanelButton, sendButtons };
 }

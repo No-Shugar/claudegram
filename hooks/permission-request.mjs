@@ -8,6 +8,14 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 const quietExit = () => process.exit(0);
+// the window's Claude pid: lets a `cg` window's channel follow this window to its new session (/clear, /resume)
+const withPid = (b) => {
+  try {
+    return JSON.stringify({ ...JSON.parse(b), claude_pid: process.env.CLAUDE_PID || process.ppid });
+  } catch {
+    return b;
+  }
+};
 
 // The bot's own SDK sessions answer permissions through canUseTool — stay out.
 if (process.env.TG_BOT_SESSION === "1") quietExit();
@@ -47,5 +55,5 @@ process.stdin.on("end", () => {
   const connectTimer = setTimeout(() => { req.destroy(); quietExit(); }, 2000);
   req.on("socket", (s) => s.on("connect", () => clearTimeout(connectTimer)));
   req.on("error", quietExit);
-  req.end(body);
+  req.end(withPid(body));
 });

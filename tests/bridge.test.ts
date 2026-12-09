@@ -10,12 +10,13 @@ import { Broker } from "../src/broker.js";
 import { formatOutgoing, type Outgoing } from "../src/format.js";
 import type { LlmCall } from "../src/llm.js";
 import { Registry } from "../src/registry.js";
+import { Channels } from "../src/channels.js";
 
 const SECRET = "s3cr3t";
 const servers: { close(): void }[] = [];
 afterEach(() => { for (const s of servers.splice(0)) s.close(); });
 
-async function setup(opts: { botRunning?(name: string): boolean } = {}) {
+async function setup(opts: { botRunning?(name: string): boolean; channels?: Channels; log?(...p: unknown[]): void } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "br-"));
   const reg = new Registry(join(dir, "r.json"));
   await reg.load();
@@ -32,6 +33,8 @@ async function setup(opts: { botRunning?(name: string): boolean } = {}) {
     edit: async (id, text) => { edits.push({ id, text }); },
     stopWaitMs: 400,
     botRunning: opts.botRunning,
+    channels: opts.channels,
+    log: opts.log,
   });
   servers.push(srv);
   const port = (srv.address() as AddressInfo).port;
@@ -443,6 +446,157 @@ describe("stale terminal window guard", () => {
   });
 });
 
+describe("plain terminal windows (for taking one over from Telegram)", () => {
+  const call = (port: number, path: string, body: unknown) =>
+    fetch(`http://127.0.0.1:${port}${path}`, { method: "POST", headers: { "x-bridge-secret": SECRET, "content-type": "application/json" }, body: JSON.stringify(body) });
+
+  it("a hook records the window's Claude pid; a prompt marks it busy, the end of the turn idle", async () => {
+    const { port, state } = await setup();
+    await call(port, "/session-start", { session_id: "sid", claude_pid: 77 });
+    expect(state.windowsOf("sid")[0]).toMatchObject({ pid: 77, busy: false });
+    await call(port, "/prompt-check", { session_id: "sid", claude_pid: "77" });
+    expect(state.windowsOf("sid")[0]).toMatchObject({ pid: 77, busy: true });
+    await call(port, "/stop", { session_id: "sid", claude_pid: 77 });
+    expect(state.windowsOf("sid")[0]).toMatchObject({ pid: 77, busy: false });
+  });
+
+  it("a hook without a valid pid records nothing; a channel poll is not a plain window", async () => {
+    const { port, state } = await setup({ channels: new Channels() });
+    await call(port, "/session-start", { session_id: "a" });
+    await call(port, "/session-start", { session_id: "b", claude_pid: "x" });
+    await call(port, "/channel/poll", { session_id: "c", claude_pid: 9, cwd: "E:\\atlas", wait_ms: 1 });
+    expect([state.windowsOf("a"), state.windowsOf("b"), state.windowsOf("c")]).toEqual([[], [], []]);
+  });
+});
+
+describe("channel (windows started with cg)", () => {
+  it("seen live: a closed cg window says bye → the bot stops calling it live at once; logged", async () => {
+    const channels = new Channels();
+    const lines: string[] = [];
+    const { port } = await setup({ channels, log: (...p) => lines.push(p.join(" ")) });
+    const post2 = (path: string, body: unknown, secret = SECRET) => fetch(`http://127.0.0.1:${port}${path}`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: JSON.stringify(body) });
+    await post2("/channel/poll", { session_id: "w1", claude_pid: 7, cwd: "E:\\atlas", wait_ms: 1 });
+    expect(channels.liveFor("w1")).toBe(true);
+    expect((await post2("/channel/bye", { session_id: "w1", claude_pid: 7 }, "bad")).status).toBe(403);
+    expect((await post2("/channel/bye", { session_id: "w1", claude_pid: 7 })).status).toBe(200);
+    expect(channels.liveFor("w1")).toBe(false);
+    expect(lines.join("\n")).toMatch(/channel bye/);
+  });
+
+  it("a poll that comes after its window's bye neither brings it back nor touches the registry", async () => {
+    const channels = new Channels();
+    const { port, reg } = await setup({ channels });
+    const post2 = (path: string, body: unknown) => fetch(`http://127.0.0.1:${port}${path}`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": SECRET }, body: JSON.stringify(body) });
+    await post2("/channel/bye", { session_id: "w9", claude_pid: 9 });
+    const t = Date.now();
+    const r = await post2("/channel/poll", { session_id: "w9", claude_pid: 9, cwd: "E:\\atlas", wait_ms: 1 });
+    expect(r.status).toBe(200);
+    expect(Date.now() - t).toBeGreaterThanOrEqual(900); // at least a second even if it asked for no wait: no tight loop
+    expect(channels.liveFor("w9")).toBe(false);
+    expect(reg.all().some((x) => x.sessionId === "w9")).toBe(false);
+  });
+
+  it("logs delivery, reply and a rebind — names and counts only, never the text", async () => {
+    const channels = new Channels();
+    const lines: string[] = [];
+    const { port } = await setup({ channels, log: (...p) => lines.push(p.join(" ")) });
+    const post2 = (path: string, body: unknown) => fetch(`http://127.0.0.1:${port}${path}`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": SECRET }, body: JSON.stringify(body) });
+    const res = post2("/channel/poll", { session_id: "w1", claude_pid: 7, cwd: "E:\\atlas", wait_ms: 3000 });
+    await vi.waitFor(() => expect(channels.liveFor("w1")).toBe(true));
+    channels.push("w1", { text: "секретный текст", images: [] });
+    await res;
+    await post2("/channel/reply", { session_id: "w1", text: "ответ тоже секрет" });
+    await post2("/session-start", { session_id: "w2", claude_pid: 7 });
+    const all = lines.join("\n");
+    expect(all).toMatch(/channel delivered 1 .*atlas/);
+    expect(all).toMatch(/channel reply .*atlas/);
+    expect(all).toMatch(/channel rebind/);
+    expect(all).not.toMatch(/секрет/);
+  });
+
+  const call = (port: number, path: string, body: unknown, secret = SECRET) =>
+    fetch(`http://127.0.0.1:${port}${path}`, { method: "POST", headers: { "content-type": "application/json", "x-bridge-secret": secret }, body: JSON.stringify(body) });
+
+  it("refuses a poll or a reply without the secret", async () => {
+    const channels = new Channels();
+    const { port } = await setup({ channels });
+    expect((await call(port, "/channel/poll", { session_id: "w1", claude_pid: 7, cwd: "E:\\atlas", wait_ms: 10 }, "bad")).status).toBe(403);
+    expect((await call(port, "/channel/reply", { session_id: "w1", text: "x" }, "bad")).status).toBe(403);
+    expect(channels.liveFor("w1")).toBe(false);
+  });
+
+  it("a poll registers the window as a terminal session and returns the messages pushed to it", async () => {
+    const channels = new Channels();
+    const { port, reg } = await setup({ channels });
+    const res = call(port, "/channel/poll", { session_id: "w1", claude_pid: 7, cwd: "E:\\atlas", wait_ms: 5000 });
+    await vi.waitFor(() => expect(channels.liveFor("w1")).toBe(true));
+    expect(reg.all().find((r) => r.sessionId === "w1")).toMatchObject({ name: "atlas", origin: "terminal" });
+    channels.push("w1", { text: "привет", images: [] });
+    expect(await (await res).json()).toEqual({ messages: [{ text: "привет", images: [] }], session_id: "w1" });
+  });
+
+  it("a poll of a session the bot knew as its own makes it the window's (terminal)", async () => {
+    const channels = new Channels();
+    const { port, reg } = await setup({ channels });
+    await reg.upsert({ name: "мой бот", sessionId: "w1", cwd: "E:\\atlas", origin: "bot", status: "idle", queue: [], tgMessageIds: [], updatedAt: 1 });
+    await call(port, "/channel/poll", { session_id: "w1", claude_pid: 7, cwd: "E:\\atlas", wait_ms: 1 });
+    expect(reg.get("мой бот")).toMatchObject({ origin: "terminal", sessionId: "w1" });
+    expect(reg.all()).toHaveLength(1);
+  });
+
+  it("reply goes to Telegram as the session's answer and clears the Telegram-turn mark (no second copy at Stop)", async () => {
+    const channels = new Channels();
+    const { port, sent, state } = await setup({ channels });
+    await call(port, "/channel/poll", { session_id: "w1", claude_pid: 7, cwd: "E:\\atlas", wait_ms: 1 });
+    await state.markTgTurn("w1");
+    const r = await call(port, "/channel/reply", { session_id: "w1", text: "готово: тесты зелёные" });
+    expect(r.status).toBe(200);
+    expect(sent).toEqual([{ kind: "done", project: "atlas", origin: "terminal", body: "готово: тесты зелёные" }]);
+    expect(await state.takeTgTurn("w1")).toBe(false);
+  });
+
+  it("a reply, or any hook from the window, counts as a sign of life (no «window is silent» warning)", async () => {
+    const channels = new Channels();
+    const { port } = await setup({ channels });
+    await call(port, "/channel/poll", { session_id: "w1", claude_pid: 7, cwd: "E:\\atlas", wait_ms: 1 });
+    channels.sent("w1");
+    await call(port, "/channel/reply", { session_id: "w1", text: "ок" });
+    expect(channels.silent(0)).toEqual([]);
+    channels.sent("w1");
+    await call(port, "/session-start", { session_id: "w1", claude_pid: 7 });
+    expect(channels.silent(0)).toEqual([]);
+  });
+
+  it("the window's own start time reaches the channel registry (labels survive a bot restart)", async () => {
+    const channels = new Channels();
+    const { port } = await setup({ channels });
+    await call(port, "/channel/poll", { session_id: "w1", claude_pid: 7, cwd: "E:\\atlas", wait_ms: 1, started_at: 1_700_000_000_000 });
+    expect(channels.windows()[0].since).toBe(1_700_000_000_000);
+  });
+
+  it("reply for a session the bot does not know is refused", async () => {
+    const { port, sent } = await setup({ channels: new Channels() });
+    expect((await call(port, "/channel/reply", { session_id: "nobody", text: "x" })).status).toBe(404);
+    expect(sent).toEqual([]);
+  });
+
+  it("any hook carrying the window's Claude pid moves the channel to the window's new session (/clear)", async () => {
+    const channels = new Channels();
+    const { port } = await setup({ channels });
+    const waiting = call(port, "/channel/poll", { session_id: "old", claude_pid: 7, cwd: "E:\\atlas", wait_ms: 3000 });
+    await vi.waitFor(() => expect(channels.liveFor("old")).toBe(true));
+    await call(port, "/session-start", { session_id: "new", claude_pid: "7", hook_event_name: "SessionStart", source: "clear" });
+    expect(channels.liveFor("new")).toBe(true);
+    expect(channels.liveFor("old")).toBe(false);
+    channels.push("new", { text: "дошло", images: [] });
+    expect(await (await waiting).json()).toMatchObject({ messages: [{ text: "дошло", images: [] }] });
+    // the server polls again with the id it started with: it stays on the new session and is told so
+    const again = await call(port, "/channel/poll", { session_id: "old", claude_pid: 7, cwd: "E:\\atlas", wait_ms: 1 });
+    expect(await again.json()).toEqual({ messages: [], session_id: "new" });
+    expect(channels.liveFor("old")).toBe(false);
+  });
+});
+
 describe("hook script", () => {
   const HOOK = resolve("hooks/permission-request.mjs");
   const run = (env: Record<string, string>, stdin: string) =>
@@ -509,6 +663,18 @@ describe("hook script", () => {
     const ss = await spawnHook("hooks/session-start.mjs", env, JSON.stringify({ session_id: "sid", hook_event_name: "SessionStart", source: "resume" }));
     expect(ss).toMatchObject({ code: 0, out: "" });
     expect((await spawnHook("hooks/prompt-check.mjs", env, input)).out).toBe("");
+  });
+
+  it("every hook tells the bridge its window's Claude pid, so a cg channel follows the window's new session", async () => {
+    for (const hook of ["hooks/session-start.mjs", "hooks/prompt-check.mjs", "hooks/stop.mjs"]) {
+      const channels = new Channels();
+      const { port, dir } = await setup({ channels });
+      writeFileSync(join(dir, "tg-bridge.secret"), SECRET);
+      await channels.poll({ sid: "old", pid: 4242, cwd: "E:\\atlas" }, 1);
+      const env = { TG_BRIDGE_SECRET_FILE: join(dir, "tg-bridge.secret"), TG_BRIDGE_PORT: String(port), CLAUDE_PID: "4242" };
+      await spawnHook(hook, env, JSON.stringify({ session_id: "new", hook_event_name: "X" }));
+      expect(channels.liveFor("new"), hook).toBe(true);
+    }
   });
 
   it("prompt-check lets the prompt through when the bot is down, there is no secret, or in a bot session", async () => {

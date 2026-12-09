@@ -19,7 +19,12 @@ type Data = {
   panel?: PanelEntry[];
   /** That panel's snapshot time: the page sends it back, an older panel is refused. */
   panelStamp?: number;
+  /** Plain terminal windows by their Claude's pid (from hooks): the session each shows, so one can be closed from Telegram. */
+  termWindows?: Record<string, { sid: string; at: number; busy: boolean }>;
 };
+
+/** A window's Claude process as a hook reported it: `at` = when (a pid started later is someone else). */
+export type TermWindow = { pid: number; at: number; busy: boolean };
 
 export type PanelEntry = { id: string; title: string; cwd?: string };
 
@@ -44,7 +49,7 @@ export class BotState {
     }
     try {
       const d = JSON.parse(raw) as Partial<Data>;
-      this.data = { current: d.current, limitReset: d.limitReset, tgTurns: Array.isArray(d.tgTurns) ? d.tgTurns : [], panel: Array.isArray(d.panel) ? d.panel : [], panelStamp: typeof d.panelStamp === "number" ? d.panelStamp : undefined, later: Array.isArray(d.later) ? d.later : [], touch: d.touch && typeof d.touch === "object" ? d.touch : {} };
+      this.data = { current: d.current, limitReset: d.limitReset, tgTurns: Array.isArray(d.tgTurns) ? d.tgTurns : [], panel: Array.isArray(d.panel) ? d.panel : [], panelStamp: typeof d.panelStamp === "number" ? d.panelStamp : undefined, later: Array.isArray(d.later) ? d.later : [], termWindows: d.termWindows && typeof d.termWindows === "object" ? d.termWindows : {}, touch: d.touch && typeof d.touch === "object" ? d.touch : {} };
     } catch {
       await copyFile(this.file, this.file + ".bad").catch(() => undefined);
       this.data = empty();
@@ -146,6 +151,33 @@ export class BotState {
   staleFor(sessionId: string): number | undefined {
     const t = this.data.touch[sessionId];
     return t?.botAt !== undefined && t.botAt > (t.terminalAt ?? 0) ? t.botAt : undefined;
+  }
+
+  /** A hook from the window whose Claude is `pid` reports session `sid`; busy undefined keeps the last value. */
+  seeWindow(sid: string, pid: number, at: number, busy?: boolean): Promise<void> {
+    return this.mutate((d) => {
+      const w = (d.termWindows ??= {});
+      const prev = w[String(pid)];
+      // keyed by pid: one window shows one session (after /clear or /resume its old one is no longer open there),
+      // while one session may be open in two windows
+      w[String(pid)] = { sid, at, busy: busy ?? (prev?.sid === sid ? prev.busy : false) };
+    });
+  }
+
+  /** Every window last seen showing this session. */
+  windowsOf(sid: string): TermWindow[] {
+    return Object.entries(this.data.termWindows ?? {}).filter(([, x]) => x.sid === sid).map(([pid, x]) => ({ pid: Number(pid), at: x.at, busy: x.busy }));
+  }
+
+  /** Every plain window a hook reported (any session). */
+  allWindows(): (TermWindow & { sid: string })[] {
+    return Object.entries(this.data.termWindows ?? {}).map(([pid, x]) => ({ pid: Number(pid), at: x.at, busy: x.busy, sid: x.sid }));
+  }
+
+  forgetWindows(sid: string): Promise<void> {
+    return this.mutate((d) => {
+      for (const [pid, x] of Object.entries(d.termWindows ?? {})) if (x.sid === sid) delete d.termWindows![pid];
+    });
   }
 
   private mutate(change: (d: Data) => void): Promise<void> {

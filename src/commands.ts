@@ -1,10 +1,12 @@
 import { basename } from "node:path";
-import { act, deliver, ensureRecord, recentSessions, type ActionDeps } from "./actions.js";
+import { act, deliver, ensureFolder, ensureRecord, recentSessions, type ActionDeps } from "./actions.js";
+import { terminalName } from "./bridge.js";
 import type { LimitInfo } from "./limit.js";
 import { buildSnapshot, encodeSnapshot, parsePanelData } from "./panel.js";
 import type { BotState } from "./bot-state.js";
 import { escapeHtml } from "./format.js";
 import { titleOf, type DiskSession, type Picks } from "./picks.js";
+import { liveWindows, unknownClaude, type Procs } from "./takeover.js";
 
 export type Command =
   | { cmd: "help" | "status" | "stop" | "stopall" | "limit" | "panel" }
@@ -25,11 +27,15 @@ export type CommandDeps = ActionDeps & {
   scheduleLater?(session: string, text: string): Promise<string>;
   /** Sessions on disk (what /resume lists), to find one by title for /use <name>. */
   findDisk?(): Promise<DiskSession[]>;
+  /** One session on disk by its id (a /sessions button). */
+  findSessionById?(sessionId: string): Promise<DiskSession | undefined>;
   /** The panel page (PANEL_URL in .env); the snapshot goes after "#d=". */
   panelUrl?: string;
   /** Text plus the one keyboard button that opens the panel (only such a button lets the page send data back). */
   replyPanel?(text: string, url: string): Promise<void>;
   readLimit?(): Promise<LimitInfo | undefined>;
+  /** The PC's processes: lets the owner close a session's plain window from Telegram and take the session over. */
+  procs?: Procs;
 };
 
 /** The `/` menu Telegram shows (setMyCommands). */
@@ -107,9 +113,21 @@ export function commandFor(i: { text: string; images: string[] }): Command | und
 
 const say = (d: CommandDeps, t: string) => d.reply(escapeHtml(t));
 
-async function enter(d: CommandDeps, name: string, force: boolean, again: string): Promise<void> {
+async function enter(d: CommandDeps, name: string, force: boolean, again: string, offerTakeover = true): Promise<void> {
   const rec = d.reg.get(name);
   if (!rec) return void (await say(d, `Не знаю сессию «${name}». Покажу список: /sessions`));
+  // Open in a plain window on the PC (not cg): never a second copy over it — ask whether to close that window.
+  const sid = rec.sessionId;
+  if (offerTakeover && !force && sid && d.procs && d.replyButtons && !d.channels?.liveFor(sid)) {
+    const wins = await liveWindows(d.state, d.procs, sid);
+    if (wins.length) {
+      const busy = wins.some((w) => w.busy) ? ", и Claude там сейчас работает — текущий шаг оборвётся" : "";
+      return void (await d.replyButtons(
+        `🖥 «${name}» открыта в окне на ПК${busy}. Закрыть окно и забрать сессию в телефон?`, // plain text (no HTML)
+        [[{ text: "Закрыть на ПК и забрать", data: `k:${sid}` }], [{ text: "Оставить окно", data: `w:${sid}` }]],
+      ));
+    }
+  }
   // A terminal session's messages are queued for its window (never a second copy): nothing to refuse.
   if (!force && rec.origin !== "terminal") {
     const min = await d.outsideMinutes?.(name);
@@ -133,8 +151,59 @@ async function enter(d: CommandDeps, name: string, force: boolean, again: string
   }
   await d.state.setCurrent(name);
   const model = rec.model ?? "как в терминале";
-  const terminal = d.reg.get(name)?.origin === "terminal" ? `\nСессия открыта в терминале: сообщения уйдут, когда там закончится шаг; итог пришлю сюда. Окно закрыто? ${again}! — бот заберёт сессию себе.` : "";
+  const now = d.reg.get(name);
+  // no plain window has it either (hooks report each one): the first message makes the bot take it (adoptIfClosed)
+  const noWindow = now?.origin === "terminal" && !!d.procs && !!now.sessionId && !d.channels?.liveFor(now.sessionId) && !(await liveWindows(d.state, d.procs, now.sessionId)).length;
+  const terminal = now?.origin !== "terminal"
+    ? ""
+    : d.channels?.liveFor(now.sessionId)
+      ? "\n🖥 Открыта в окне cg: пишешь прямо туда, Claude отвечает сразу, ответ придёт сюда."
+      : noWindow
+        ? (await unknownClaude({ state: d.state, procs: d.procs!, channels: d.channels }))
+          ? d.replyButtons
+            ? "\nОкна с ней бот не видит, но на ПК работает Claude, о котором он не знает. Напишешь — спрошу, забрать ли сессию."
+            : "\nОкна с ней бот не видит, но на ПК работает Claude, о котором он не знает: сообщения будут ждать окно."
+          : "\nОкна на ПК нет: напишешь — бот возьмёт сессию себе и ответит здесь."
+        : `\nСессия открыта в терминале: сообщения уйдут, когда там закончится шаг; итог пришлю сюда. Чтобы сразу — открой окно командой cg. Окно закрыто? ${again}! — бот заберёт сессию себе.`;
   await say(d, `💬 Теперь ты в «${name}» (${rec.cwd}, ${model}). Выйти: /use${terminal}`);
+}
+
+/**
+ * A session button (/sessions): enter the session it names by id — a tap on an older list still opens what it says.
+ * Returns where the id was found (for the log): registry, window (a live cg window), disk, or missing.
+ */
+export async function enterById(d: CommandDeps, sessionId: string): Promise<"registry" | "window" | "disk" | "missing"> {
+  let name = d.reg.all().find((r) => r.sessionId === sessionId)?.name;
+  let found: "registry" | "window" | "disk" | "missing" = name ? "registry" : "missing";
+  // seen live: a cg window right after /clear is a new session — not on disk yet, recorded only at its next poll.
+  // A button from a list shown before that /clear carries the window's old id: follow the window.
+  const now = d.channels?.current(sessionId) ?? sessionId;
+  const win = name ? undefined : d.channels?.windows().find((w) => w.sid === now);
+  if (win) {
+    found = "window";
+    name = terminalName(d.reg, win.cwd, win.sid);
+    if (d.reg.get(name)) await d.reg.update(name, (x) => ({ ...x, sessionId: win.sid, cwd: win.cwd, origin: "terminal" }));
+    else await d.reg.upsert({ name, sessionId: win.sid, cwd: win.cwd, origin: "terminal", status: "idle", queue: [], tgMessageIds: [], updatedAt: Date.now() });
+  }
+  if (!name) {
+    const s = await d.findSessionById?.(sessionId);
+    if (!s) {
+      await say(d, "Не нашёл эту сессию (удалена?). Покажу свежий список: /sessions");
+      return "missing";
+    }
+    found = "disk";
+    name = await ensureRecord(d, s, s.customTitle || s.summary || s.sessionId);
+  }
+  await enter(d, name, false, `/use ${name}`);
+  return found;
+}
+
+/** «Оставить окно»: enter the session; messages wait for that window (handed over when its step ends). */
+export async function keepWindow(d: CommandDeps, sessionId: string): Promise<void> {
+  const rec = d.reg.all().find((r) => r.sessionId === sessionId);
+  if (!rec) return void (await say(d, "Не нашёл эту сессию. Покажу свежий список: /sessions"));
+  await d.reg.update(rec.name, (r) => ({ ...r, origin: "terminal" }));
+  await enter(d, rec.name, false, `/use ${rec.name}`, false);
 }
 
 export async function runCommand(c: Command, d: CommandDeps): Promise<void> {
@@ -190,7 +259,7 @@ export async function runCommand(c: Command, d: CommandDeps): Promise<void> {
     }
     case "new": {
       if (!c.cwd) return void (await say(d, "В какой папке? Например: /new E:\\проект: что сделать"));
-      if (!(await d.exists(c.cwd))) return void (await say(d, `Папка не найдена: ${c.cwd}`));
+      if (!(await ensureFolder(d, c.cwd))) return;
       const base = basename(c.cwd.replace(/[\\/]+$/, "")) || c.cwd;
       const used = await d.mgr.start(base, c.cwd, c.text || "Осмотрись в проекте и коротко скажи, что видишь.", []);
       await d.state.setCurrent(used);

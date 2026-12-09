@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { BotState } from "../src/bot-state.js";
 import { Broker } from "../src/broker.js";
-import { COMMAND_MENU, commandFor, parseCommand, runCommand, runPanel, type CommandDeps } from "../src/commands.js";
+import { COMMAND_MENU, commandFor, enterById, keepWindow, parseCommand, runCommand, runPanel, type CommandDeps } from "../src/commands.js";
+import { Channels } from "../src/channels.js";
 import { Picks } from "../src/picks.js";
 import { Registry } from "../src/registry.js";
 
@@ -120,6 +121,134 @@ describe("runCommand", () => {
     expect(replies.join("\n")).not.toMatch(/мин назад/);
   });
 
+  it("a session button enters the session it names — by id, even if a newer list put another session at its number", async () => {
+    const { d, state, picks, reg } = await deps();
+    await reg.upsert({ name: "Атлас", sessionId: "a", cwd: "C:\\x", origin: "bot", status: "idle", queue: [], tgMessageIds: [], updatedAt: 1 });
+    picks.set([disk("z", "Другая")]);
+    await enterById(d, "a");
+    expect(state.current()).toBe("Атлас");
+  });
+
+  it("a button for a session on disk the bot has not opened yet: found by id, recorded, entered", async () => {
+    const { d, state, reg } = await deps({ findSessionById: vi.fn(async (id: string) => (id === "b" ? disk("b", "Новый скил") : undefined)) });
+    await enterById(d, "b");
+    expect(state.current()).toBe("Новый скил");
+    expect(reg.get("Новый скил")?.sessionId).toBe("b");
+  });
+
+  it("seen live: a cg window right after /clear (new session, not on disk, not recorded yet) — its button still enters it", async () => {
+    const channels = new Channels();
+    await channels.poll({ sid: "fresh", pid: 5, cwd: "C:\\Users\\owner" }, 1);
+    const { d, state, reg } = await deps({ channels, findSessionById: vi.fn(async () => undefined) });
+    await enterById(d, "fresh");
+    expect(state.current()).toBeDefined();
+    expect(reg.get(state.current()!)).toMatchObject({ sessionId: "fresh", origin: "terminal", cwd: "C:\\Users\\owner" });
+  });
+
+  it("a button from a list shown before /clear (old id) enters the same cg window on its new session", async () => {
+    const channels = new Channels();
+    await channels.poll({ sid: "before", pid: 5, cwd: "C:\\Users\\owner" }, 1);
+    channels.rebind(5, "after");
+    const { d, state, reg } = await deps({ channels, findSessionById: vi.fn(async () => undefined) });
+    await enterById(d, "before");
+    expect(reg.get(state.current()!)).toMatchObject({ sessionId: "after", origin: "terminal" });
+  });
+
+  it("a button for a session that no longer exists says so and enters nothing", async () => {
+    const { d, state, replies } = await deps({ findSessionById: vi.fn(async () => undefined) });
+    await enterById(d, "gone");
+    expect(state.current()).toBeUndefined();
+    expect(replies.join("\n")).toMatch(/не нашёл/i);
+  });
+
+  describe("a session open in a plain window on the PC: offer to close it and take the session", () => {
+    const claude = { name: "claude.exe", commandLine: "claude.exe", startedAt: 1 };
+    const withWindow = async (busy: boolean, over: Partial<CommandDeps> = {}) => {
+      const buttons: { text: string; rows: { text: string; data: string }[][] }[] = [];
+      const procs = { info: vi.fn(async (pid: number) => (pid === 77 ? claude : undefined)), kill: vi.fn(async () => {}) };
+      const x = await deps({ procs, replyButtons: vi.fn(async (text, rows) => void buttons.push({ text, rows })), ...over } as Partial<CommandDeps>);
+      await x.reg.upsert({ name: "t", sessionId: "s", cwd: "C:\\x", origin: "bot", status: "idle", queue: [], tgMessageIds: [], updatedAt: 1 });
+      await x.state.seeWindow("s", 77, 1000, busy);
+      return { ...x, buttons, procs };
+    };
+
+    it("both buttons, nothing entered yet, nothing closed", async () => {
+      const { d, state, buttons, procs } = await withWindow(false);
+      await enterById(d, "s");
+      expect(state.current()).toBeUndefined();
+      expect(procs.kill).not.toHaveBeenCalled();
+      expect(buttons).toHaveLength(1);
+      expect(buttons[0].text).toMatch(/открыта в окне на ПК/);
+      expect(buttons[0].text).not.toMatch(/оборвётся/);
+      expect(buttons[0].rows.flat().map((b) => b.data)).toEqual(["k:s", "w:s"]);
+    });
+
+    it("a window mid-step: the question warns the step will be cut", async () => {
+      const { d, buttons } = await withWindow(true);
+      await enterById(d, "s");
+      expect(buttons[0].text).toMatch(/сейчас работает.*оборвётся/);
+    });
+
+    it("a cg window takes messages directly: no buttons", async () => {
+      const channels = new Channels();
+      await channels.poll({ sid: "s", pid: 77, cwd: "C:\\x" }, 1);
+      const { d, buttons, state } = await withWindow(false, { channels });
+      await enterById(d, "s");
+      expect(buttons).toEqual([]);
+      expect(state.current()).toBe("t");
+    });
+
+    it("«Оставить окно»: entered, messages wait for the window (terminal record)", async () => {
+      const { d, state, reg, replies } = await withWindow(false);
+      await keepWindow(d, "s");
+      expect(state.current()).toBe("t");
+      expect(reg.get("t")).toMatchObject({ origin: "terminal" });
+      expect(replies.join("\n")).toMatch(/закончится шаг/);
+    });
+  });
+
+  it("seen live 12:27: a terminal session with no window open is not called «open in the terminal»", async () => {
+    const procs = { info: vi.fn(async () => undefined), kill: vi.fn(async () => {}), claudes: vi.fn(async () => []) };
+    const { d, reg, replies } = await deps({ procs } as Partial<CommandDeps>);
+    await reg.upsert({ name: "t", sessionId: "s", cwd: "C:\\x", origin: "terminal", status: "idle", queue: [], tgMessageIds: [], updatedAt: 1 });
+    await enterById(d, "s");
+    const all = replies.join("\n");
+    expect(all).not.toMatch(/открыта в терминале/);
+    expect(all).toMatch(/Окна на ПК нет/);
+  });
+
+  it("no window, but a Claude the bot does not know runs: entering does not promise a takeover", async () => {
+    const procs = { info: vi.fn(async () => undefined), kill: vi.fn(async () => {}), claudes: vi.fn(async () => [{ pid: 55 }]) };
+    const { d, reg, replies } = await deps({ procs, replyButtons: vi.fn(async () => {}) } as Partial<CommandDeps>);
+    await reg.upsert({ name: "t", sessionId: "s", cwd: "C:\\x", origin: "terminal", status: "idle", queue: [], tgMessageIds: [], updatedAt: 1 });
+    await enterById(d, "s");
+    const all = replies.join("\n");
+    expect(all).not.toMatch(/Окна на ПК нет/);
+    expect(all).toMatch(/не знает/);
+    expect(all).toMatch(/спрошу/);
+  });
+
+  it("an unknown Claude and no way to ask (no buttons): entering says messages wait, not «спрошу»", async () => {
+    const procs = { info: vi.fn(async () => undefined), kill: vi.fn(async () => {}), claudes: vi.fn(async () => [{ pid: 55 }]) };
+    const { d, reg, replies } = await deps({ procs, replyButtons: undefined } as Partial<CommandDeps>);
+    await reg.upsert({ name: "t", sessionId: "s", cwd: "C:\\x", origin: "terminal", status: "idle", queue: [], tgMessageIds: [], updatedAt: 1 });
+    await enterById(d, "s");
+    const all = replies.join("\n");
+    expect(all).not.toMatch(/спрошу/);
+    expect(all).toMatch(/ждать/);
+  });
+
+  it("entering a session open in a cg window says the messages go straight into that window", async () => {
+    const channels = new Channels();
+    await channels.poll({ sid: "s", pid: 1, cwd: "C:\\x" }, 1);
+    const { d, reg, replies } = await deps({ channels });
+    await reg.upsert({ name: "t", sessionId: "s", cwd: "C:\\x", origin: "terminal", status: "idle", queue: [], tgMessageIds: [], updatedAt: 1 });
+    await enterById(d, "s");
+    const all = replies.join("\n");
+    expect(all).toContain("🖥");
+    expect(all).not.toMatch(/закончится шаг/);
+  });
+
   it("/use N! on a terminal session = the window is closed: the bot takes it over, the stuck queue is shown back", async () => {
     const { d, state, reg, replies } = await deps();
     await reg.upsert({ name: "t", sessionId: "s", cwd: "C:\\x", origin: "terminal", status: "idle", queue: ["сделай X", "и Y"], tgMessageIds: [], updatedAt: 1 });
@@ -196,6 +325,14 @@ describe("runCommand", () => {
     await runCommand({ cmd: "new", cwd: "E:\\orion", text: "прогони тесты" }, d);
     expect((mgr.start as any).mock.calls[0].slice(0, 3)).toEqual(["orion", "E:\\orion", "прогони тесты"]);
     expect(state.current()).toBe("orion");
+  });
+
+  it("/new into a folder that does not exist yet creates it", async () => {
+    const made: string[] = [];
+    const { d, mgr } = await deps({ exists: vi.fn(async () => false), mkdir: async (p: string) => void made.push(p) });
+    await runCommand({ cmd: "new", cwd: "C:\\proj\\idea", text: "начни" }, d);
+    expect(made).toEqual(["C:\\proj\\idea"]);
+    expect((mgr.start as any).mock.calls[0].slice(0, 3)).toEqual(["idea", "C:\\proj\\idea", "начни"]);
   });
 
   describe("/panel and what the panel sends back", () => {

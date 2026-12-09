@@ -8,9 +8,9 @@
 
 ## What it does
 
-- **Chat with a session** — `/sessions`, pick a number, then just write (or send a voice message / photo). Replies come back to Telegram. `/use` returns to the menu.
+- **Chat with a session** — `/sessions`, tap a session (or type its number), then just write (or send a voice message / photo). Replies come back to Telegram. `/use` returns to the menu.
 - **Same session as in the terminal** — requests from Telegram land in the real session history: back at the PC, `/resume` shows everything.
-- **Terminal sessions too** — via Claude Code hooks: approval prompts of an open terminal come to Telegram, your answer goes back; messages for that window are queued and delivered when its turn ends.
+- **Terminal sessions too** — via Claude Code hooks: approval prompts of an open terminal come to Telegram, your answer goes back; a window opened with `cg` gets your messages at once (live, both ways); other windows get them queued until their turn ends.
 - **Approvals** — 🔐 "Can I run `npm test`?" → answer in plain words ("yes", "no, run lint first").
 - **Commands** — `/panel` `/sessions` `/use` `/status` `/stop` `/stopall` `/limit` `/later` `/new` `/model` `/help`.
 - **Panel** — a Telegram Mini App with your sessions, the limit as bars and a task box.
@@ -51,6 +51,17 @@ node scripts/install-hook.mjs          # shows what would change in ~/.claude/se
 node scripts/install-hook.mjs --yes    # backs the file up, then writes
 node scripts/install-hook.mjs --remove --yes   # undo
 ```
+
+**Live terminal windows — `cg`** (recommended): open Claude Code with `cg` instead of `claude`. What you write to that session in Telegram appears in the window at once, Claude answers there, and the answer comes back to Telegram — no queue, no `/resume` when you are back. It uses Claude Code [channels](https://code.claude.com/docs/en/channels) (research preview): Claude Code asks once per start to confirm the development channel.
+
+```powershell
+node scripts/install-cg.mjs          # shows where cg.cmd would go
+node scripts/install-cg.mjs --yes    # writes it (default: %USERPROFILE%\.local\bin)
+cg                                   # pick a recent session of any folder (number), Enter = new one here
+cg new                               # new session here
+cg --resume / cg -c / ...            # any claude arguments work
+```
+Windows opened with plain `claude` still work through the hooks: messages wait until the window's current step ends.
 
 **Autostart** (hidden, restarts after crashes):
 

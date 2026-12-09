@@ -1,5 +1,6 @@
 import { basename, resolve } from "node:path";
 import type { Broker } from "./broker.js";
+import type { Channels } from "./channels.js";
 import { escapeHtml } from "./format.js";
 import { titleOf, type DiskSession, type Picks } from "./picks.js";
 import type { Registry } from "./registry.js";
@@ -13,6 +14,8 @@ export type ActionDeps = {
   /** Plain text to the owner (escaped here). */
   reply(text: string, replyTo?: number): Promise<number[]>;
   exists(path: string): Promise<boolean>;
+  /** Create a folder (and its parents): a new project started from the phone. */
+  mkdir?(path: string): Promise<void>;
   /** Claude Code sessions on disk (the SDK's listSessions); newest first. */
   /** programmatic: false = exactly what the terminal's /resume lists; true = also SDK sessions (the bot's own, helpers). */
   listDiskSessions?(o: { dir?: string; limit: number; programmatic: boolean }): Promise<DiskSession[]>;
@@ -22,12 +25,37 @@ export type ActionDeps = {
   current?(): string | undefined;
   /** Make a session current (entering it from the menu). */
   setCurrent?(name: string | undefined): Promise<void>;
+  /** Windows started with `cg`: a message for their session goes straight in. */
+  channels?: Pick<Channels, "liveFor" | "push" | "windows" | "current"> & Partial<Pick<Channels, "sent">>;
+  /** Remember that this session's next turn was started from Telegram (its end is reported there too). */
+  markTg?(sessionId: string): Promise<void>;
+  /** Text with inline buttons (rows); a button's data comes back through the bot's onButton. */
+  replyButtons?(text: string, rows: { text: string; data: string }[][]): Promise<void>;
+  /**
+   * A terminal session's message found no cg window: if no window has the session open, take it over (or ask).
+   * true = handled (the queued message goes in through the takeover); false = its window is open, keep waiting.
+   */
+  orphan?(sessionId: string): Promise<boolean>;
 };
 
 export type { DiskSession };
 
 /** The bot's own model calls (intent / approval; Haiku at the time) were saved as sessions before persistSession:false. */
 const SERVICE_PROMPT = /^(Известные сессии:|Ответ владельца:)/;
+
+/** Same folder whatever the slashes or case: E:/a/ = E:\A. */
+const normDir = (p: string) => p.replace(/[\\/]+/g, "/").replace(/\/$/, "").toLowerCase();
+const samePath = (a: string, b: string) => normDir(a) === normDir(b);
+
+/** A session button: short enough to read on a phone (Telegram cuts long button text). */
+function buttonLabel(s: DiskSession, i: number, withDir: boolean, window?: { since: number }): string {
+  const title = titleOf(s).slice(0, 40);
+  const when = new Date(s.lastModified).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+  const dir = withDir && s.cwd ? ` · ${basename(s.cwd.replace(/[\\/]+$/, "")) || s.cwd}` : "";
+  // several cg windows in one folder look alike: when each was opened, and its session id's start
+  const win = window ? ` · окно ${new Date(window.since).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })} · ${s.sessionId.slice(0, 4)} 🖥` : "";
+  return `${i + 1}. ${title} — ${when}${dir}${win}`;
+}
 
 function sessionLine(s: DiskSession, i: number, withDir: boolean): string {
   const title = titleOf(s);
@@ -44,7 +72,7 @@ const HELP =
   "Не понял. Примеры:\n• запусти новую в E:\\проект: что сделать\n• открой сессию «имя» и сделай …\n• статус (что делает бот)\n• последние 5 сессий в C:\\Users\\имя\n• стоп (прервать шаг) / закрой сессию «имя»";
 
 
-const say = (d: ActionDeps, text: string) => d.reply(escapeHtml(text));
+const say = (d: Pick<ActionDeps, "reply">, text: string) => d.reply(escapeHtml(text));
 
 /**
  * The newest sessions: what /resume shows, plus the bot's own sessions (SDK sessions, which /resume hides). Other SDK
@@ -81,12 +109,22 @@ export async function ensureRecord(d: Pick<ActionDeps, "reg">, found: DiskSessio
 }
 
 export async function deliver(d: ActionDeps, session: string, text: string, images: string[], model?: ModelChoice, forceArg = false) {
-  if (d.reg.get(session)?.origin === "terminal") {
-    // A terminal session is owned by its live CLI; the Stop hook picks this up when the turn ends.
+  const rec = d.reg.get(session);
+  if (rec?.origin === "terminal") {
     // photos: the window runs on this PC, so their downloaded paths are enough for it to open them
-    const item = [text.trim(), ...images.map((p) => `[фото из Telegram: ${resolve(p)}]`)].filter(Boolean).join("\n");
+    const paths = images.map((p) => resolve(p));
+    // A window started with `cg`: straight in, Claude answers now (the reply comes back by itself).
+    if (rec.sessionId && d.channels?.push(rec.sessionId, { text: text.trim(), images: paths })) {
+      await d.markTg?.(rec.sessionId);
+      d.channels.sent?.(rec.sessionId); // if the window never shows life, the owner is told
+      return;
+    }
+    // Any other window is owned by its live CLI; the Stop hook picks this up when the turn ends.
+    const item = [text.trim(), ...paths.map((p) => `[фото из Telegram: ${p}]`)].filter(Boolean).join("\n");
     await d.reg.update(session, (x) => ({ ...x, queue: [...x.queue, item] }));
-    return void (await say(d, `📝 ${session} (терминал): записал, передам, когда сессия закончит текущий шаг.`));
+    // seen live: the window was closed, yet the message sat in a queue nobody would read
+    if (rec.sessionId && (await d.orphan?.(rec.sessionId))) return;
+    return void (await say(d, `📝 ${session} (терминал): записал, передам, когда сессия закончит текущий шаг. Чтобы доходило сразу — открой это окно командой cg.`));
   }
   // Only the explicit command the bot itself suggests: «продолжи X принудительно» / «продолжи X всё равно»
   // (the word may also lead: «принудительно продолжи X»). In a task ("обнови кэш принудительно",
@@ -100,6 +138,28 @@ export async function deliver(d: ActionDeps, session: string, text: string, imag
   const force = forceArg || (startsWithContinue && (leading.test(text) || trailing.test(text)));
   const r = await d.mgr.send(session, text, images, model, force);
   if (r === "queued") await say(d, `⏳ ${session}: принял, передам после текущего шага.`);
+}
+
+/** A full local path with a drive and no «..»: E:\x, C:\a\b. Only such a folder is created from a message. */
+// a drive, then parts none of which is only dots and spaces: Windows trims trailing dots/spaces, so «.. » or «. .»
+// could act as «..»
+const CREATABLE = {
+  test: (p: string) => /^[A-Za-z]:[\\/]/.test(p) && !p.slice(3).split(/[\\/]/).some((part) => /^[. ]*\.[. ]*$/.test(part)),
+};
+
+/**
+ * The folder for a new session. Missing → created (a new project from the phone), but only for a full path with a
+ * drive; anything else → ask for one. True when the folder is there to start in.
+ */
+export async function ensureFolder(d: Pick<ActionDeps, "exists" | "mkdir" | "reply">, cwd: string): Promise<boolean> {
+  if (await d.exists(cwd)) return true;
+  if (!CREATABLE.test(cwd) || !d.mkdir) {
+    await say(d, `Папки «${cwd}» нет. Напиши полный путь с диском, например E:\\мой-проект — создам её и запущу там Claude.`);
+    return false;
+  }
+  await d.mkdir(cwd);
+  await say(d, `📁 Создал папку ${cwd}`);
+  return true;
 }
 
 /** Carry out a routed owner message. Never throws: failures are reported to the owner. */
@@ -152,9 +212,10 @@ async function intent(r: Extract<Route, { to: "intent" }>, i: Inbound, d: Action
   switch (it.intent) {
     case "new": {
       if (!it.cwd) return void (await say(d, "В какой папке запустить? Например: запусти новую в E:\\проект: что сделать"));
-      if (!(await d.exists(it.cwd))) return void (await say(d, `Папка не найдена: ${it.cwd}`));
       const name = it.session ?? basename(it.cwd.replace(/[\\/]+$/, ""));
       if (d.mgr.isActive(name)) return void (await say(d, `Сессия «${name}» уже работает. Напиши ей напрямую.`));
+      // after the name check: a refused start must not leave a stray folder behind
+      if (!(await ensureFolder(d, it.cwd))) return;
       const used = await d.mgr.start(name, it.cwd, it.text || "Осмотрись в проекте и коротко скажи, что видишь.", i.images, model);
       await d.setCurrent?.(used);
       return void (await say(d, `▶️ ${used}: запустил новую сессию.${d.setCurrent ? " 💬 Теперь ты в ней. Выйти: /use" : ""}`));
@@ -179,11 +240,22 @@ async function intent(r: Extract<Route, { to: "intent" }>, i: Inbound, d: Action
       if (!d.listDiskSessions) return void (await say(d, "Список сессий с диска недоступен."));
       const limit = it.limit ?? 10;
       const dir = it.cwd;
-      const found = await recentSessions(d, { dir, limit });
+      const disk = await recentSessions(d, { dir, limit });
+      // a fresh cg window has said nothing yet, so it is not on disk: list it anyway, on top
+      const fresh: DiskSession[] = (d.channels?.windows() ?? [])
+        .filter((w) => !disk.some((s) => s.sessionId === w.sid) && (!dir || samePath(w.cwd, dir)))
+        .map((w) => ({ sessionId: w.sid, customTitle: d.reg.all().find((r) => r.sessionId === w.sid)?.name ?? (basename(w.cwd) || w.cwd), lastModified: Date.now(), cwd: w.cwd }));
+      const found = [...fresh, ...disk];
       const where = dir ? ` — ${dir}` : " (все папки)";
       if (!found.length) return void (await say(d, `Сессий не нашёл${where}.`));
       d.picks?.set(found); // «открой 2» / «во второй» refers to this list
       const head = `🗂 Последние ${found.length}${where}:`;
+      if (d.replyButtons) {
+        // a tap enters the session; the button names it by id, so a tap on an older list still opens what it says
+        const live = new Map((d.channels?.windows() ?? []).map((w) => [w.sid, w]));
+        const rows = found.map((s, i) => [{ text: buttonLabel(s, i, !dir, live.get(s.sessionId)), data: `s:${s.sessionId}` }]);
+        return void (await d.replyButtons(`${head}\n🖥 — открыта в окне cg: пишешь прямо туда.`, rows));
+      }
       return void (await say(d, [head, ...found.map((s, i) => sessionLine(s, i, !dir))].join("\n")));
     }
     case "stopall": {

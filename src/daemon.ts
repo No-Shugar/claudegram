@@ -1,8 +1,9 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { access } from "node:fs/promises";
+import { access, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { startBridge } from "./bridge.js";
+import { Channels } from "./channels.js";
 import { getSessionInfo, listSessions, query, renameSession } from "@anthropic-ai/claude-agent-sdk";
 import { act, deliver, type ActionDeps } from "./actions.js";
 import { makeScheduleLater, startLaterTimer } from "./later.js";
@@ -13,7 +14,8 @@ import { makeLlm } from "./llm.js";
 import { maskSecrets } from "./mask.js";
 import { AlreadyRunning, EXIT_ALREADY_RUNNING, EXIT_CONFIG, LOCK_PORT, notifyStartupFailure, takeLock } from "./lifecycle.js";
 import { BotState } from "./bot-state.js";
-import { COMMAND_MENU, commandFor, runCommand, runPanel, type CommandDeps } from "./commands.js";
+import { COMMAND_MENU, commandFor, enterById, keepWindow, runCommand, runPanel, type CommandDeps } from "./commands.js";
+import { adoptIfClosed, takeOver, winProcs } from "./takeover.js";
 import { formatLimit, readLimit } from "./limit.js";
 import { Picks } from "./picks.js";
 import { recoverOnStart } from "./recovery.js";
@@ -113,10 +115,16 @@ export async function main(): Promise<void> {
     },
   });
 
+  // windows started with `cg`: the owner's messages go straight into them
+  const SILENT_MS = 5 * 60_000;
+  const channels = new Channels();
   const deps: ActionDeps = {
-    reg, broker, mgr,
+    reg, broker, mgr, channels,
+    markTg: (sid) => state.markTgTurn(sid),
+    replyButtons: async (text, rows) => void (await tg.sendButtons(text, rows)),
     reply: (text, replyTo) => tg.send([text], replyTo),
     exists: (p) => access(p).then(() => true, () => false),
+    mkdir: (p) => mkdir(p, { recursive: true }).then(() => undefined),
     listDiskSessions: (o) => listSessions({ dir: o.dir, limit: o.limit, includeProgrammatic: o.programmatic }),
     picks,
     current: () => state.current(),
@@ -147,15 +155,24 @@ export async function main(): Promise<void> {
     reg, llm,
   });
 
+  const procs = winProcs();
   const cmdDeps: CommandDeps = {
     ...deps, state, picks,
     outsideMinutes: (name) => mgr.changedOutsideMinutes(name),
     findDisk: () => listSessions({ limit: 300, includeProgrammatic: false }),
+    findSessionById: (id) => getSessionInfo(id),
     limitText: async () => formatLimit(await readLimit()),
     readLimit: () => readLimit(),
     panelUrl: cfg.panelUrl,
     replyPanel: (text, url) => tg.sendPanelButton(text, url),
     scheduleLater: makeScheduleLater({ state, limit: () => readLimit() }),
+    procs,
+  };
+  // a terminal session with no window open: the bot takes it (see adoptIfClosed); "window" = keep waiting for it
+  deps.orphan = async (sid) => {
+    const r = await adoptIfClosed({ ...cmdDeps, procs }, sid);
+    log("orphan", sid.slice(0, 8), r);
+    return r !== "window";
   };
   const onInbound = async (i: Inbound) => {
     // A command is for the bot, never for a session (an unknown /x is passed on by runCommand itself).
@@ -177,6 +194,17 @@ export async function main(): Promise<void> {
       log("panel data", `${data.length} chars`); // never the text: it may hold the task
       picks.takeLast();
       return runPanel(data, cmdDeps);
+    },
+    onButton: async (data) => {
+      picks.takeLast();
+      const fail = (e: unknown) => { void deps.reply(escapeHtml(`⚠️ ${(e as Error).message}`)); return "error"; };
+      // close the session's plain window on the PC and take the session (the owner tapped it)
+      if (data.startsWith("k:")) return void log("button k", data.slice(2, 10), await takeOver({ ...cmdDeps, procs }, data.slice(2)).catch(fail));
+      if (data.startsWith("w:")) return void (await keepWindow(cmdDeps, data.slice(2)).catch(fail), log("button w", data.slice(2, 10)));
+      if (!data.startsWith("s:")) return void log("button", data.split(":")[0]);
+      // a session id prefix and where it was found — enough to trace a failed tap, never a title
+      const where = await enterById(cmdDeps, data.slice(2)).catch((e) => { void deps.reply(escapeHtml(`⚠️ ${(e as Error).message}`)); return "error"; });
+      log("button s", data.slice(2, 10), where);
     },
     onVoice: async (fileId, replyTo) => {
       try {
@@ -210,7 +238,22 @@ export async function main(): Promise<void> {
     edit: (id, html) => tg.edit(id, html),
     log,
     botRunning: (name) => mgr.isActive(name),
+    channels,
   });
+  // a cg window that closed with messages still waiting for it: say so, never drop them silently
+  setInterval(() => {
+    // a cg window took a message but showed no sign of life for 5 min (e.g. its channel prompt was never confirmed)
+    for (const sid of channels.silent(SILENT_MS)) {
+      const name = reg.all().find((r) => r.sessionId === sid)?.name ?? "окно";
+      log("channel silent", name);
+      void deps.reply(escapeHtml(`🤔 Окно «${name}» молчит 5 мин после твоего сообщения. Если там висит вопрос про канал («local development») — подтверди его и пришли сообщение заново. Если Claude просто долго работает — ответ придёт.`)).catch(() => undefined);
+    }
+    for (const lost of channels.sweep()) {
+      const name = reg.all().find((r) => r.sessionId === lost.sid)?.name ?? "окно";
+      const list = lost.messages.map((m) => `• ${m.text}${m.images.length ? ` (+${m.images.length} фото)` : ""}`).join("\n");
+      void deps.reply(escapeHtml(`📭 Окно «${name}» закрылось — не доставлено ${lost.messages.length} сообщ. Пришли заново, когда откроешь:\n${list}`)).catch(() => undefined);
+    }
+  }, 30_000).unref();
   log("bridge on 127.0.0.1:" + cfg.bridgePort);
   log("started as @" + tg.bot.botInfo.username);
   const recovered = await recoverOnStart(reg);
@@ -232,7 +275,7 @@ export async function main(): Promise<void> {
   };
   process.on("uncaughtException", fatal("uncaughtException"));
   process.on("unhandledRejection", fatal("unhandledRejection"));
-  await tg.bot.start({ allowed_updates: ["message"], drop_pending_updates: false });
+  await tg.bot.start({ allowed_updates: ["message", "callback_query"], drop_pending_updates: false });
 }
 
 if (process.argv[1] && /daemon\.(ts|js)$/.test(process.argv[1])) {

@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { act, type ActionDeps } from "../src/actions.js";
 import { Broker } from "../src/broker.js";
+import { Channels } from "../src/channels.js";
 import { Picks } from "../src/picks.js";
 import { Registry } from "../src/registry.js";
 import type { Inbound } from "../src/route.js";
@@ -73,6 +74,40 @@ describe("session list from disk", () => {
     const items = replies.join("\n").split("\n").filter((l) => /^\d+\./.test(l));
     expect(items).toHaveLength(4);
     expect(items[0]).toContain("owner");
+  });
+
+  it("with buttons: one message, one tap-to-enter button per session (data = its session id), 🖥 on cg windows", async () => {
+    const { d, replies } = await deps();
+    const picks = new Picks();
+    const sent: { text: string; rows: { text: string; data: string }[][] }[] = [];
+    const channels = new Channels();
+    await channels.poll({ sid: "s2", pid: 1, cwd: "C:\\Users\\owner" }, 1);
+    await act({ to: "intent", intent: { intent: "sessions", cwd: "C:\\Users\\owner", limit: 3 } }, inb("x"), {
+      ...d, picks, channels, listDiskSessions: lister(), replyButtons: async (text, rows) => void sent.push({ text, rows }),
+    });
+    expect(replies).toEqual([]);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].text).toMatch(/Последние 3/);
+    expect(sent[0].rows.map((r) => r[0].data)).toEqual(["s:s1", "s:s2", "s:s3"]);
+    expect(sent[0].rows[0][0].text).toMatch(/^1\. Новый скил/);
+    expect(sent[0].rows[1][0].text).toMatch(/🖥/);
+    expect(sent[0].rows[0][0].text).not.toMatch(/🖥/);
+    expect(picks.get(2)?.sessionId).toBe("s2"); // typing «2» still works
+  });
+
+  it("a fresh cg window (nothing said yet, so not on disk) is still listed, on top, with 🖥", async () => {
+    const { d, reg } = await deps();
+    const sent: { text: string; rows: { text: string; data: string }[][] }[] = [];
+    const channels = new Channels();
+    await channels.poll({ sid: "fresh", pid: 1, cwd: "E:\\atlas" }, 1);
+    await reg.upsert({ name: "atlas", sessionId: "fresh", cwd: "E:\\atlas", origin: "terminal", status: "idle", queue: [], tgMessageIds: [], updatedAt: 1 });
+    const picks = new Picks();
+    await act({ to: "intent", intent: { intent: "sessions" } }, inb("x"), { ...d, picks, channels, listDiskSessions: lister(), replyButtons: async (text, rows) => void sent.push({ text, rows }) });
+    expect(sent[0].rows[0][0]).toMatchObject({ data: "s:fresh" });
+    expect(sent[0].rows[0][0].text).toMatch(/^1\. atlas.*🖥/);
+    // same-folder windows must be told apart: when the window was opened and its session id's start
+    expect(sent[0].rows[0][0].text).toMatch(/окно \d\d:\d\d · fres/);
+    expect(picks.get(1)?.sessionId).toBe("fresh");
   });
 
   it("a shown list is remembered for numbered picks", async () => {
@@ -211,6 +246,51 @@ describe("act", () => {
     expect(reg.get("t")?.queue).toEqual([`[фото из Telegram: E:\\bot\\inbox\\1.jpg]\n[фото из Telegram: ${resolve("data\\inbox\\2.jpg")}]`]);
   });
 
+  it("a terminal session open in a cg window: the message (and photo paths) goes straight into the window, nothing queued", async () => {
+    const { d, reg, mgr, replies } = await deps();
+    const channels = new Channels();
+    const polled = channels.poll({ sid: "s", pid: 1, cwd: "E:\\a" }, 5_000);
+    const marked: string[] = [];
+    d.channels = channels;
+    d.markTg = async (sid) => void marked.push(sid);
+    await reg.upsert({ name: "t", sessionId: "s", cwd: "E:\\a", origin: "terminal", status: "idle", queue: [], tgMessageIds: [], updatedAt: 1 });
+    await act({ to: "session", session: "t" }, { ...inb("глянь"), images: ["E:\\bot\\inbox\\1.jpg"] }, d);
+    expect(await polled).toEqual([{ text: "глянь", images: ["E:\\bot\\inbox\\1.jpg"] }]);
+    expect(reg.get("t")?.queue).toEqual([]);
+    expect(mgr.send).not.toHaveBeenCalled();
+    expect(marked).toEqual(["s"]); // the turn it starts reports back to Telegram even if Claude forgets the reply tool
+    expect(replies).toEqual([]); // no «queued» noise: the answer itself comes back
+    expect(channels.silent(0)).toEqual(["s"]); // watched: if the window never shows life, the owner is told
+  });
+
+  it("a terminal window without the channel: queued as before, and the owner is told how to make it instant", async () => {
+    const { d, reg, replies } = await deps();
+    d.channels = new Channels();
+    await reg.upsert({ name: "t", sessionId: "s", cwd: "E:\\a", origin: "terminal", status: "idle", queue: [], tgMessageIds: [], updatedAt: 1 });
+    await act({ to: "session", session: "t" }, inb("ещё"), d);
+    expect(reg.get("t")?.queue).toEqual(["ещё"]);
+    expect(replies.join("\n")).toMatch(/cg/);
+  });
+
+  it("seen live 12:28: no window has the terminal session open → the bot takes it (asked by orphan), no «queued» note", async () => {
+    const { d, reg, replies } = await deps();
+    const asked: string[] = [];
+    d.orphan = async (sid) => (asked.push(sid), true);
+    await reg.upsert({ name: "t", sessionId: "s", cwd: "E:\\a", origin: "terminal", status: "idle", queue: [], tgMessageIds: [], updatedAt: 1 });
+    await act({ to: "session", session: "t" }, inb("ещё"), d);
+    expect(asked).toEqual(["s"]);
+    expect(reg.get("t")?.queue).toEqual(["ещё"]); // queued first: the takeover sends what waited
+    expect(replies.join("\n")).not.toMatch(/записал/);
+  });
+
+  it("its window is open (orphan says no): queued with the note, as before", async () => {
+    const { d, reg, replies } = await deps();
+    d.orphan = async () => false;
+    await reg.upsert({ name: "t", sessionId: "s", cwd: "E:\\a", origin: "terminal", status: "idle", queue: [], tgMessageIds: [], updatedAt: 1 });
+    await act({ to: "session", session: "t" }, inb("ещё"), d);
+    expect(replies.join("\n")).toMatch(/записал/);
+  });
+
   it("'принудительно' forces a resume past the changed-outside guard", async () => {
     const { d, mgr } = await deps();
     await act({ to: "message", session: "a" }, inb("продолжи a принудительно"), d);
@@ -265,12 +345,39 @@ describe("act", () => {
     expect(replies[0]).toMatch(/папк/i);
   });
 
-  it("new session in a missing folder is refused", async () => {
+  it("a new project from the phone: the folder does not exist yet — it is created, then Claude starts there with the idea", async () => {
     const { d, mgr, replies } = await deps();
     (d.exists as any).mockResolvedValue(false);
-    await act({ to: "intent", intent: { intent: "new", cwd: "E:\\nope", text: "x" } }, inb("x"), d);
+    const made: string[] = [];
+    d.mkdir = async (p) => void made.push(p);
+    await act({ to: "intent", intent: { intent: "new", cwd: "E:\\идея-магазин", text: "сделай лендинг" } }, inb("x"), d);
+    expect(made).toEqual(["E:\\идея-магазин"]);
+    expect((mgr.start as any).mock.calls[0].slice(0, 3)).toEqual(["идея-магазин", "E:\\идея-магазин", "сделай лендинг"]);
+    expect(replies.join("\n")).toMatch(/Создал папку E:\\идея-магазин/);
+  });
+
+  it("a name already running: refused BEFORE any folder is made (no stray folder)", async () => {
+    const { d, mgr, replies } = await deps({ isActive: vi.fn(() => true) });
+    (d.exists as any).mockResolvedValue(false);
+    const made: string[] = [];
+    d.mkdir = async (p) => void made.push(p);
+    await act({ to: "intent", intent: { intent: "new", cwd: "E:\\busy", text: "x" } }, inb("x"), d);
+    expect(made).toEqual([]);
     expect(mgr.start).not.toHaveBeenCalled();
-    expect(replies[0]).toMatch(/не найдена/i);
+    expect(replies.join("\n")).toMatch(/уже работает/);
+  });
+
+  it("a missing folder that is not a full path with a drive (E:\\…) is not created: the owner is asked for one", async () => {
+    const { d, mgr, replies } = await deps();
+    (d.exists as any).mockResolvedValue(false);
+    const made: string[] = [];
+    d.mkdir = async (p) => void made.push(p);
+    for (const cwd of ["projects\\x", "\\\\server\\share\\x", "E:x", "E:\\a\\..\\..\\b", "E:\\a\\.. \\b", "E:\\a\\. .\\b", "E:\\..."]) {
+      await act({ to: "intent", intent: { intent: "new", cwd, text: "x" } }, inb("x"), d);
+    }
+    expect(made).toEqual([]);
+    expect(mgr.start).not.toHaveBeenCalled();
+    expect(replies.every((r) => /полный путь/i.test(r))).toBe(true);
   });
 
   it("new session starts in the folder, named after it, with no forced model (the word опус no longer switches it)", async () => {
